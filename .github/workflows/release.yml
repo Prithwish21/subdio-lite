@@ -1,0 +1,62 @@
+# Builds Subdio Lite, tries its setup file and publishes it as a release. Start it by hand on
+# GitHub under Actions, or push a tag. The version is the one in the Makefile.
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test Subdio Lite
+        run: mingw32-make test
+      - name: Build Subdio Lite
+        run: mingw32-make -j4
+      - name: Build the setup file
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path $nsis)) { choco install nsis --yes --no-progress }
+          mingw32-make "NSIS=$nsis"
+        working-directory: setup
+      # Installs, opens and removes it, the way a user would.
+      - name: Try the setup file
+        timeout-minutes: 6
+        run: |
+          Add-Type -Namespace Windows -Name Desk -MemberDefinition @'
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr kind, string title);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+          '@
+          foreach ($name in @("Subdio Lite")) {
+            $file = $name.Replace(" ", "_")
+            $exe = $name.ToLower().Replace(" ", "-") + ".exe"
+            $to = "$env:RUNNER_TEMP\$file"
+            Start-Process "setup\build\${file}_setup.exe" "/S /D=$to" -Wait
+            if (!(Test-Path "$to\$exe")) { throw "$name wasn't installed" }
+            $run = Start-Process "$to\$exe" -PassThru
+            $seconds = 0
+            while (![Windows.Desk]::IsWindowVisible([Windows.Desk]::FindWindowW([IntPtr]::Zero, $name))) {
+              if ($run.HasExited) { throw "$name ended by itself with $($run.ExitCode)" }
+              if (++$seconds -gt 60) { throw "$name didn't show its window" }
+              Start-Sleep 1
+            }
+            Start-Process "$to\uninstall.exe" "/S _?=$to" -Wait
+            if (!$run.HasExited -or (Test-Path "$to\$exe")) { throw "$name wasn't removed" }
+            "$name was installed, showed its window after $seconds s and was removed"
+          }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |
+            **Subdio_Lite_setup.exe** installs just for you, without an administrator. It isn't signed, so Windows may ask before it opens it.
+        run: |
+          $version = "v" + [regex]::Match((Get-Content Makefile -Raw), "VERSION := (\S+)").Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne $version) { throw "The tag is $env:GITHUB_REF_NAME, but this is $version" }
+          gh release create $version setup/build/Subdio_Lite_setup.exe --target $env:GITHUB_SHA --title "Subdio Lite $version" --notes "$env:NOTES"
